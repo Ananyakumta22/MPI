@@ -1,0 +1,1972 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.13/html-to-image.min.js" integrity="sha512-iZ2ORl595Wx6miw+GuadDet4WQbdSWS3JLMoNfY8cRGoEFy6oT3G9IbcrBeL6AfkgpA51ETt/faX6yLV+/gFJg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+    <script>
+      (function() {
+        const originalConsole = window.console;
+        window.console = {
+          log: (...args) => {
+            originalConsole.log(...args);
+            window.parent.postMessage({ type: 'console', message: args.join(' ') }, '*');
+          },
+          error: (...args) => {
+            originalConsole.error(...args);
+            window.parent.postMessage({ type: 'console', message: 'Error: ' + args.join(' ') }, '*');
+          },
+          warn: (...args) => {
+            originalConsole.warn(...args);
+            window.parent.postMessage({ type: 'console', message: 'Warning: ' + args.join(' ') }, '*');
+          }
+        };
+
+        let requestId = 0;
+        let callbacksMap = new Map();
+        let streamControllers = new Map();
+        
+        window.claude = {
+          complete: (prompt) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'claudeComplete', id, prompt }, '*');
+            });
+          }
+        };
+
+        window.storage = {
+          get: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageGet', id, key, shared }, '*');
+            });
+          },
+          set: (key, value, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageSet', id, key, value, shared }, '*');
+            });
+          },
+          delete: (key, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageDelete', id, key, shared }, '*');
+            });
+          },
+          list: (prefix, shared = false) => {
+            return new Promise((resolve, reject) => {
+              const id = requestId++;
+              callbacksMap.set(id, { resolve, reject });
+              window.parent.postMessage({ type: 'storageList', id, prefix, shared }, '*');
+            });
+          }
+        };
+
+        let pendingBlobs = new Map();
+        URL.createObjectURL = (blob) => {
+          // Store the blob and create an ID and URL for it
+          const blobId = `blob-${Date.now()}-${Math.random()}`;
+          pendingBlobs.set(blobId, blob);
+          return `blob-request://${blobId}`;
+        };
+
+        URL.revokeObjectURL = (url) => {
+          // Remove the blob from our store
+          const blobId = url.replace("blob-request://", "");
+          pendingBlobs.delete(blobId);
+        };
+
+        const getBlobFromURL = (url) => {
+          const blobId = url.replace("blob-request://", "");
+          return pendingBlobs.get(blobId);
+        };
+
+        // Override global fetch with streaming support
+        window.fetch = (url, init = {}) => {
+          return new Promise((resolve, reject) => {
+            const id = requestId++;
+            const channelId = `fetch-${id}-${Date.now()}`;
+            
+            callbacksMap.set(id, { 
+              resolve: (response) => {
+                // Create a ReadableStream for the response body
+                const stream = new ReadableStream({
+                  start(controller) {
+                    streamControllers.set(channelId, controller);
+                  },
+                  cancel() {
+                    streamControllers.delete(channelId);
+                  }
+                });
+                
+                // Create and return the Response with the stream
+                resolve(new Response(stream, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                }));
+              },
+              reject,
+              channelId
+            });
+            
+            window.parent.postMessage({
+              type: 'proxyFetch',
+              id,
+              url,
+              init,
+              channelId
+            }, '*');
+          });
+        };
+
+        window.addEventListener('message', async (event) => {
+          if (event.data.type === 'takeScreenshot') {
+            const rootElement = document.getElementById('artifacts-component-root-html');
+            if (!rootElement) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: new Error('Root element not found'),
+              }, '*');
+              return;
+            }
+            // Catch CDN load failures (htmlToImage undefined) and toPng errors
+            // so the parent always gets a response instead of hanging forever.
+            try {
+              const screenshot = await htmlToImage.toPng(rootElement, {
+                imagePlaceholder:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAA1JREFUGFdjePDgwX8ACOQDoNsk0PMAAAAASUVORK5CYII=",
+              });
+              window.parent.postMessage({
+                type: 'screenshotData',
+                data: screenshot,
+              }, '*');
+            } catch (err) {
+              window.parent.postMessage({
+                type: 'screenshotError',
+                error: err instanceof Error ? err : new Error(String(err)),
+              }, '*');
+            }
+          } else if (event.data.type === 'claudeComplete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.completion);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'proxyFetchResponse') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+              callbacksMap.delete(event.data.id);
+            } else {
+              // Initial response with headers, status, etc.
+              callback.resolve({
+                status: event.data.status,
+                statusText: event.data.statusText,
+                headers: event.data.headers
+              });
+              // Don't delete the callback yet if streaming
+              if (!event.data.body) {
+                callbacksMap.delete(event.data.id);
+              }
+            }
+          } else if (event.data.type === 'proxyFetchStream') {
+            // Handle streaming data chunks
+            const controller = streamControllers.get(event.data.channelId);
+            if (controller) {
+              if (event.data.error) {
+                controller.error(new Error(event.data.error));
+                streamControllers.delete(event.data.channelId);
+              } else if (event.data.done) {
+                controller.close();
+                streamControllers.delete(event.data.channelId);
+                // Clean up the callback
+                const callback = Array.from(callbacksMap.entries()).find(
+                  ([_, value]) => value.channelId === event.data.channelId
+                );
+                if (callback) {
+                  callbacksMap.delete(callback[0]);
+                }
+              } else if (event.data.chunk) {
+                controller.enqueue(new Uint8Array(event.data.chunk));
+              }
+            }
+          } else if (event.data.type === 'storageGet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageSet') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageDelete') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          } else if (event.data.type === 'storageList') {
+            const callback = callbacksMap.get(event.data.id);
+            if (event.data.error) {
+              callback.reject(new Error(event.data.error));
+            } else {
+              callback.resolve(event.data.result);
+            }
+            callbacksMap.delete(event.data.id);
+          }
+        });
+
+        window.addEventListener('click', (event) => {
+          const isEl = event.target instanceof HTMLElement;
+          if (!isEl) return;
+    
+          // find ancestor links
+          const linkEl = event.target.closest("a");
+          if (!linkEl || !linkEl.href) return;
+    
+          event.preventDefault();
+          event.stopImmediatePropagation();
+    
+          if (linkEl.href.startsWith("blob-request:")) {
+            const blob = getBlobFromURL(linkEl.href);
+            if (!blob) return;
+            void blob.arrayBuffer().then((data) => {
+              window.parent.postMessage({
+                type: "downloadFile",
+                filename: linkEl.download,
+                data,
+                mimeType: blob.type || "application/octet-stream",
+              });
+            });
+          } else if (linkEl.href.startsWith("data:")) {
+            const [header, base64Data] = linkEl.href.split(",");
+            const mimeMatch = header.match(/data:([^;]+)/);
+            const mimeType = mimeMatch ? mimeMatch[1] : "application/octet-stream";
+            const binaryString = atob(base64Data);
+            const data = Uint8Array.from(binaryString, (c) =>
+              c.charCodeAt(0),
+            ).buffer;
+            window.parent.postMessage({
+              type: "downloadFile",
+              filename: linkEl.download,
+              data,
+              mimeType,
+            });
+          } else {
+            let linkUrl;
+            try {
+              linkUrl = new URL(linkEl.href);
+            } catch (error) {
+              return;
+            }
+    
+            if (linkUrl.hostname === window.location.hostname) return;
+      
+            window.parent.postMessage({
+              type: 'openExternal',
+              href: linkEl.href,
+            }, '*');
+          }
+      });
+
+        const originalOpen = window.open;
+        window.open = function (url) {
+          window.parent.postMessage({
+            type: "openExternal",
+            href: url,
+          }, "*");
+        };
+
+        window.addEventListener('error', (event) => {
+          window.parent.postMessage({ type: 'console', message: 'Uncaught Error: ' + event.message }, '*');
+        });
+      })();
+    </script>
+  
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Ananya Kumtakar — Gesture Controlled Bot</title>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:ital,wght@0,300;0,400;0,500;1,300&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"/>
+<style>
+  :root {
+    --bg: #0a0c10;
+    --surface: #111318;
+    --card: #16191f;
+    --border: #1f2330;
+    --accent: #00e5ff;
+    --accent2: #7c3aed;
+    --accent3: #10b981;
+    --text: #e2e8f0;
+    --muted: #64748b;
+    --heading-font: 'Syne', sans-serif;
+    --body-font: 'DM Sans', sans-serif;
+    --mono: 'JetBrains Mono', monospace;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html { scroll-behavior: smooth; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--body-font);
+    font-size: 16px;
+    line-height: 1.7;
+    overflow-x: hidden;
+  }
+
+  /* ── SCROLLBAR ── */
+  ::-webkit-scrollbar { width: 4px; }
+  ::-webkit-scrollbar-track { background: var(--bg); }
+  ::-webkit-scrollbar-thumb { background: var(--accent2); border-radius: 2px; }
+
+  /* ── NAV ── */
+  nav {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 100;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 1rem 3rem;
+    background: rgba(10,12,16,0.85);
+    backdrop-filter: blur(20px);
+    border-bottom: 1px solid var(--border);
+  }
+  .nav-logo {
+    font-family: var(--heading-font);
+    font-weight: 800;
+    font-size: 1.1rem;
+    letter-spacing: -0.02em;
+    color: var(--accent);
+  }
+  .nav-links { display: flex; gap: 2rem; list-style: none; }
+  .nav-links a {
+    font-family: var(--mono);
+    font-size: 0.75rem;
+    color: var(--muted);
+    text-decoration: none;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    transition: color .2s;
+  }
+  .nav-links a:hover { color: var(--accent); }
+
+  /* ── HERO ── */
+  .hero {
+    min-height: 100vh;
+    display: flex; flex-direction: column; justify-content: center;
+    padding: 8rem 3rem 5rem;
+    position: relative;
+    overflow: hidden;
+  }
+  .hero::before {
+    content: '';
+    position: absolute; inset: 0;
+    background:
+      radial-gradient(ellipse 60% 50% at 70% 40%, rgba(0,229,255,.07) 0%, transparent 70%),
+      radial-gradient(ellipse 40% 40% at 20% 70%, rgba(124,58,237,.08) 0%, transparent 60%);
+    pointer-events: none;
+  }
+  .hero-eyebrow {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.18em;
+    color: var(--accent);
+    text-transform: uppercase;
+    margin-bottom: 1.5rem;
+    opacity: 0;
+    animation: fadeUp .6s .2s forwards;
+  }
+  .hero-title {
+    font-family: var(--heading-font);
+    font-size: clamp(2.8rem, 7vw, 6rem);
+    font-weight: 800;
+    line-height: 1.0;
+    letter-spacing: -0.03em;
+    max-width: 14ch;
+    opacity: 0;
+    animation: fadeUp .7s .35s forwards;
+  }
+  .hero-title span { color: var(--accent); }
+  .hero-sub {
+    font-size: 1.1rem;
+    color: var(--muted);
+    max-width: 52ch;
+    margin-top: 1.8rem;
+    font-weight: 300;
+    opacity: 0;
+    animation: fadeUp .7s .5s forwards;
+  }
+  .hero-meta {
+    display: flex; gap: 2rem; flex-wrap: wrap;
+    margin-top: 2.8rem;
+    opacity: 0;
+    animation: fadeUp .7s .65s forwards;
+  }
+  .meta-pill {
+    display: flex; align-items: center; gap: .6rem;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 100px;
+    padding: .45rem 1.1rem;
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    color: var(--muted);
+    letter-spacing: .05em;
+  }
+  .meta-pill .dot {
+    width: 6px; height: 6px; border-radius: 50%;
+    background: var(--accent3);
+    animation: pulse 2s infinite;
+  }
+  @keyframes pulse {
+    0%,100% { opacity:1; transform:scale(1); }
+    50% { opacity:.4; transform:scale(.8); }
+  }
+  .hero-scroll {
+    position: absolute; bottom: 2.5rem; left: 3rem;
+    font-family: var(--mono); font-size: .68rem;
+    color: var(--muted); letter-spacing: .12em;
+    display: flex; align-items: center; gap: .8rem;
+    opacity: 0; animation: fadeUp .6s 1s forwards;
+  }
+  .hero-scroll::before {
+    content:''; display: block;
+    width: 40px; height: 1px;
+    background: var(--muted);
+  }
+  /* Grid bg decoration */
+  .hero-grid {
+    position: absolute; top: 0; right: 0;
+    width: 55vw; height: 100%;
+    background-image:
+      linear-gradient(var(--border) 1px, transparent 1px),
+      linear-gradient(90deg, var(--border) 1px, transparent 1px);
+    background-size: 40px 40px;
+    mask-image: radial-gradient(ellipse 80% 80% at 80% 50%, black 0%, transparent 70%);
+    opacity: 0.35;
+    pointer-events: none;
+  }
+
+  /* ── SECTIONS ── */
+  section { padding: 5rem 3rem; }
+  .section-label {
+    font-family: var(--mono);
+    font-size: .7rem;
+    letter-spacing: .2em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin-bottom: 1rem;
+  }
+  .section-title {
+    font-family: var(--heading-font);
+    font-size: clamp(1.8rem, 4vw, 2.8rem);
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    margin-bottom: 1rem;
+  }
+  .section-divider {
+    width: 48px; height: 3px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    border-radius: 2px;
+    margin-bottom: 3rem;
+  }
+  .max-w { max-width: 1100px; margin: 0 auto; }
+
+  @keyframes fadeUp {
+    from { opacity:0; transform: translateY(20px); }
+    to { opacity:1; transform: translateY(0); }
+  }
+
+  /* ── ABSTRACT ── */
+  .abstract-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2rem;
+    align-items: start;
+  }
+  .abstract-text {
+    color: var(--text);
+    font-size: 1.02rem;
+    font-weight: 300;
+    line-height: 1.85;
+  }
+  .abstract-text p + p { margin-top: 1rem; }
+  .abstract-highlights {
+    display: flex; flex-direction: column; gap: 1rem;
+  }
+  .highlight-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.4rem 1.6rem;
+    display: flex; gap: 1rem; align-items: flex-start;
+    transition: border-color .25s, transform .25s;
+  }
+  .highlight-card:hover {
+    border-color: var(--accent);
+    transform: translateX(4px);
+  }
+  .highlight-icon {
+    font-size: 1.4rem;
+    flex-shrink: 0;
+    margin-top: .1rem;
+  }
+  .highlight-card h4 {
+    font-family: var(--heading-font);
+    font-size: .9rem;
+    font-weight: 700;
+    margin-bottom: .25rem;
+    color: var(--text);
+  }
+  .highlight-card p {
+    font-size: .84rem;
+    color: var(--muted);
+    line-height: 1.6;
+  }
+
+  /* ── PROBLEM ── */
+  .problem-box {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--accent2);
+    border-radius: 0 12px 12px 0;
+    padding: 2rem 2.2rem;
+    margin-bottom: 2rem;
+    font-size: 1rem;
+    color: var(--text);
+    line-height: 1.8;
+  }
+  .problem-box strong { color: var(--accent); font-weight: 600; }
+  .comparison-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 1.5rem;
+    margin-top: 2rem;
+  }
+  .cmp-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.6rem;
+  }
+  .cmp-card.old { border-top: 2px solid #ef4444; }
+  .cmp-card.new { border-top: 2px solid var(--accent3); }
+  .cmp-card .cmp-badge {
+    font-family: var(--mono); font-size: .68rem;
+    letter-spacing: .12em; text-transform: uppercase;
+    margin-bottom: 1rem;
+    display: inline-block; padding: .2rem .6rem;
+    border-radius: 4px;
+  }
+  .old .cmp-badge { background: rgba(239,68,68,.1); color: #ef4444; }
+  .new .cmp-badge { background: rgba(16,185,129,.1); color: var(--accent3); }
+  .cmp-card ul { list-style: none; display: flex; flex-direction: column; gap: .6rem; }
+  .cmp-card ul li {
+    font-size: .88rem; color: var(--muted);
+    display: flex; gap: .6rem; align-items: flex-start;
+  }
+  .cmp-card ul li::before { content: '—'; color: var(--border); flex-shrink: 0; }
+  .old ul li::before { color: #ef4444; }
+  .new ul li::before { content: '✓'; color: var(--accent3); }
+
+  /* ── OBJECTIVES ── */
+  .obj-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 1.2rem;
+  }
+  .obj-item {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.4rem 1.6rem;
+    display: flex; gap: 1rem;
+    align-items: flex-start;
+    transition: border-color .25s;
+  }
+  .obj-item:hover { border-color: var(--accent2); }
+  .obj-num {
+    font-family: var(--mono);
+    font-size: .7rem;
+    color: var(--accent);
+    background: rgba(0,229,255,.08);
+    border: 1px solid rgba(0,229,255,.2);
+    border-radius: 6px;
+    padding: .25rem .5rem;
+    flex-shrink: 0;
+    margin-top: .1rem;
+  }
+  .obj-item p { font-size: .88rem; color: var(--muted); line-height: 1.6; }
+  .obj-item strong { color: var(--text); display: block; margin-bottom: .3rem; font-size: .9rem; }
+
+  /* ── BLOCK DIAGRAM ── */
+  .bd-flow {
+    display: flex;
+    align-items: stretch;
+    gap: 0;
+    margin: 2rem 0;
+    overflow-x: auto;
+    padding-bottom: .5rem;
+  }
+  .bd-node {
+    flex: 1; min-width: 180px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.6rem 1.4rem;
+    text-align: center;
+    position: relative;
+    transition: border-color .25s, background .25s;
+  }
+  .bd-node:hover { border-color: var(--accent); background: #1a1e26; }
+  .bd-node + .bd-node { margin-left: -1px; border-radius: 0; }
+  .bd-node:first-child { border-radius: 12px 0 0 12px; }
+  .bd-node:last-child { border-radius: 0 12px 12px 0; }
+  .bd-arrow {
+    display: flex; align-items: center;
+    color: var(--accent);
+    font-size: 1.2rem;
+    flex-shrink: 0;
+    z-index: 1;
+    position: relative;
+  }
+  .bd-icon { font-size: 1.8rem; margin-bottom: .6rem; display: block; }
+  .bd-title {
+    font-family: var(--heading-font);
+    font-size: .82rem;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: .4rem;
+    text-transform: uppercase;
+    letter-spacing: .05em;
+  }
+  .bd-desc { font-size: .76rem; color: var(--muted); line-height: 1.5; }
+
+  /* ── HARDWARE ── */
+  .hw-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: 1.5rem;
+  }
+  .hw-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    overflow: hidden;
+    transition: border-color .25s, transform .25s;
+  }
+  .hw-card:hover { border-color: var(--accent); transform: translateY(-3px); }
+  .hw-card-head {
+    padding: 1.4rem 1.6rem;
+    background: linear-gradient(135deg, rgba(0,229,255,.06), rgba(124,58,237,.05));
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 1rem;
+  }
+  .hw-icon { font-size: 1.8rem; }
+  .hw-card-head h3 {
+    font-family: var(--heading-font);
+    font-size: 1rem;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .hw-card-head p { font-size: .78rem; color: var(--muted); margin-top: .15rem; }
+  .hw-card-body { padding: 1.4rem 1.6rem; }
+  .hw-specs { list-style: none; display: flex; flex-direction: column; gap: .5rem; }
+  .hw-specs li {
+    display: flex; justify-content: space-between;
+    font-size: .82rem;
+    padding: .4rem 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .hw-specs li:last-child { border-bottom: none; }
+  .hw-specs .spec-key { color: var(--muted); }
+  .hw-specs .spec-val {
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: .78rem;
+    text-align: right;
+    max-width: 55%;
+  }
+
+  /* ── SOFTWARE ── */
+  .sw-list {
+    display: flex; flex-direction: column; gap: 1rem;
+  }
+  .sw-item {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.6rem;
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    gap: 1.4rem;
+    align-items: center;
+    transition: border-color .25s;
+  }
+  .sw-item:hover { border-color: var(--accent2); }
+  .sw-icon { font-size: 2rem; }
+  .sw-info h4 {
+    font-family: var(--heading-font);
+    font-weight: 700;
+    font-size: .95rem;
+    color: var(--text);
+    margin-bottom: .3rem;
+  }
+  .sw-info p { font-size: .84rem; color: var(--muted); line-height: 1.55; }
+  .sw-ver {
+    font-family: var(--mono);
+    font-size: .7rem;
+    color: var(--accent3);
+    background: rgba(16,185,129,.08);
+    border: 1px solid rgba(16,185,129,.2);
+    border-radius: 6px;
+    padding: .2rem .6rem;
+    white-space: nowrap;
+  }
+
+  /* ── ALGORITHM / CODE ── */
+  .algo-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2rem;
+  }
+  .code-block {
+    background: #0d1117;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .code-block-head {
+    background: var(--surface);
+    padding: .7rem 1.2rem;
+    display: flex; align-items: center; gap: .6rem;
+    border-bottom: 1px solid var(--border);
+  }
+  .code-dots { display:flex; gap: .35rem; }
+  .code-dots span {
+    width: 10px; height: 10px; border-radius: 50%;
+  }
+  .code-dots span:nth-child(1){ background:#ff5f56; }
+  .code-dots span:nth-child(2){ background:#ffbd2e; }
+  .code-dots span:nth-child(3){ background:#27c93f; }
+  .code-filename {
+    font-family: var(--mono);
+    font-size: .7rem;
+    color: var(--muted);
+    margin-left: .4rem;
+  }
+  .code-block pre {
+    padding: 1.4rem;
+    font-family: var(--mono);
+    font-size: .78rem;
+    line-height: 1.7;
+    color: #cdd9e5;
+    overflow-x: auto;
+    white-space: pre;
+  }
+  .kw { color: #ff7b72; }
+  .fn { color: #79c0ff; }
+  .str { color: #a5d6ff; }
+  .cmt { color: #8b949e; font-style: italic; }
+  .num { color: #f2cc60; }
+  .type { color: #ffa657; }
+
+  .pseudo-steps {
+    display: flex; flex-direction: column; gap: 0;
+  }
+  .pseudo-step {
+    display: flex; gap: 1.2rem; align-items: flex-start;
+    padding: .9rem 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .pseudo-step:last-child { border-bottom: none; }
+  .step-n {
+    font-family: var(--mono);
+    font-size: .68rem;
+    color: var(--accent2);
+    background: rgba(124,58,237,.1);
+    border-radius: 4px;
+    padding: .2rem .45rem;
+    flex-shrink: 0;
+    margin-top: .15rem;
+  }
+  .step-text { font-size: .88rem; color: var(--muted); line-height: 1.6; }
+  .step-text strong { color: var(--text); }
+
+  /* ── RESULTS (key section) ── */
+  .results-intro {
+    font-size: 1.05rem;
+    color: var(--muted);
+    font-weight: 300;
+    line-height: 1.8;
+    margin-bottom: 3rem;
+    max-width: 70ch;
+  }
+  .results-grid-top {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 1.2rem;
+    margin-bottom: 3rem;
+  }
+  .stat-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 1.8rem 1.4rem;
+    text-align: center;
+    position: relative;
+    overflow: hidden;
+    transition: border-color .3s, transform .3s;
+  }
+  .stat-card:hover { border-color: var(--accent); transform: translateY(-4px); }
+  .stat-card::before {
+    content: '';
+    position: absolute; top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+  }
+  .stat-value {
+    font-family: var(--heading-font);
+    font-size: 2.2rem;
+    font-weight: 800;
+    color: var(--accent);
+    letter-spacing: -0.03em;
+    line-height: 1;
+    margin-bottom: .4rem;
+  }
+  .stat-label {
+    font-size: .78rem;
+    color: var(--muted);
+    font-family: var(--mono);
+    letter-spacing: .06em;
+    text-transform: uppercase;
+  }
+  .stat-note { font-size: .72rem; color: var(--muted); margin-top: .3rem; opacity: .6; }
+
+  /* Gesture accuracy table */
+  .results-section-title {
+    font-family: var(--heading-font);
+    font-size: 1.15rem;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: 1.2rem;
+    display: flex; align-items: center; gap: .7rem;
+  }
+  .results-section-title::after {
+    content: '';
+    flex: 1; height: 1px;
+    background: var(--border);
+  }
+  .acc-bars { display: flex; flex-direction: column; gap: 1.2rem; margin-bottom: 3rem; }
+  .acc-row { display: grid; grid-template-columns: 120px 1fr 60px; gap: 1rem; align-items: center; }
+  .acc-label { font-size: .84rem; color: var(--muted); }
+  .acc-bar-wrap {
+    background: var(--surface);
+    border-radius: 100px;
+    height: 8px;
+    overflow: hidden;
+  }
+  .acc-bar {
+    height: 100%;
+    border-radius: 100px;
+    background: linear-gradient(90deg, var(--accent), var(--accent2));
+    width: 0;
+    transition: width 1.2s cubic-bezier(.22,1,.36,1);
+  }
+  .acc-pct {
+    font-family: var(--mono);
+    font-size: .78rem;
+    color: var(--accent);
+    text-align: right;
+  }
+
+  /* Latency breakdown */
+  .latency-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 1.2rem;
+    margin-bottom: 3rem;
+  }
+  .lat-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.4rem;
+    text-align: center;
+    position: relative;
+  }
+  .lat-card::after {
+    content: '→';
+    position: absolute; right: -1.1rem; top: 50%;
+    transform: translateY(-50%);
+    color: var(--accent);
+    font-size: .9rem;
+    z-index: 1;
+  }
+  .lat-card:last-child::after { display: none; }
+  .lat-ms {
+    font-family: var(--heading-font);
+    font-size: 1.6rem;
+    font-weight: 800;
+    color: var(--accent2);
+    letter-spacing: -0.02em;
+  }
+  .lat-source { font-size: .78rem; color: var(--muted); margin-top: .3rem; }
+
+  /* Challenges */
+  .challenges-list {
+    display: flex; flex-direction: column; gap: 1rem;
+    margin-bottom: 3rem;
+  }
+  .challenge-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.4rem 1.6rem;
+    display: grid;
+    grid-template-columns: auto 1fr 1fr;
+    gap: 1.4rem;
+    align-items: start;
+    transition: border-color .25s;
+  }
+  .challenge-card:hover { border-color: rgba(239,68,68,.4); }
+  .challenge-icon { font-size: 1.4rem; padding-top: .1rem; }
+  .challenge-problem h5 {
+    font-family: var(--heading-font);
+    font-size: .88rem; font-weight: 700;
+    color: #ef4444;
+    margin-bottom: .3rem;
+  }
+  .challenge-problem p, .challenge-solution p { font-size: .82rem; color: var(--muted); line-height: 1.6; }
+  .challenge-solution h5 {
+    font-family: var(--heading-font);
+    font-size: .88rem; font-weight: 700;
+    color: var(--accent3);
+    margin-bottom: .3rem;
+  }
+
+  /* Power table */
+  .power-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin-bottom: 3rem;
+  }
+  .power-table th, .power-table td {
+    padding: .8rem 1rem;
+    font-size: .84rem;
+    border-bottom: 1px solid var(--border);
+    text-align: left;
+  }
+  .power-table th {
+    font-family: var(--mono);
+    font-size: .7rem;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: .08em;
+    background: var(--surface);
+  }
+  .power-table tr:hover td { background: rgba(255,255,255,.02); }
+  .power-table td:nth-child(3) { color: var(--accent); font-family: var(--mono); font-size: .8rem; }
+
+  /* Discussion paragraph */
+  .discussion-text {
+    font-size: 1rem;
+    color: var(--muted);
+    font-weight: 300;
+    line-height: 1.85;
+    max-width: 72ch;
+  }
+  .discussion-text p + p { margin-top: 1rem; }
+  .discussion-text strong { color: var(--text); font-weight: 500; }
+
+  /* ── APPLICATIONS ── */
+  .app-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    gap: 1.2rem;
+  }
+  .app-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.6rem;
+    transition: border-color .25s, transform .25s;
+  }
+  .app-card:hover { border-color: var(--accent2); transform: translateY(-3px); }
+  .app-card .app-icon { font-size: 2rem; margin-bottom: .8rem; display: block; }
+  .app-card h4 {
+    font-family: var(--heading-font);
+    font-size: .95rem; font-weight: 700;
+    color: var(--text);
+    margin-bottom: .5rem;
+  }
+  .app-card p { font-size: .83rem; color: var(--muted); line-height: 1.6; }
+
+  /* ── FUTURE ── */
+  .future-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 1.2rem;
+  }
+  .future-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 1.4rem 1.6rem;
+    border-left: 3px solid var(--accent2);
+    transition: border-left-color .25s;
+  }
+  .future-card:hover { border-left-color: var(--accent); }
+  .future-card h4 {
+    font-family: var(--heading-font);
+    font-weight: 700;
+    font-size: .92rem;
+    color: var(--text);
+    margin-bottom: .5rem;
+  }
+  .future-card p { font-size: .83rem; color: var(--muted); line-height: 1.6; }
+
+  /* ── CONCLUSION ── */
+  .conclusion-text {
+    font-size: 1.02rem;
+    color: var(--muted);
+    line-height: 1.85;
+    font-weight: 300;
+    max-width: 72ch;
+  }
+  .conclusion-text p + p { margin-top: 1rem; }
+  .conclusion-text strong { color: var(--text); font-weight: 500; }
+
+  /* ── REFERENCES ── */
+  .ref-list {
+    display: flex; flex-direction: column; gap: .7rem;
+    counter-reset: ref;
+  }
+  .ref-item {
+    font-size: .84rem;
+    color: var(--muted);
+    padding: .7rem 1rem .7rem 3rem;
+    position: relative;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    line-height: 1.6;
+    counter-increment: ref;
+    transition: border-color .2s;
+  }
+  .ref-item:hover { border-color: var(--border); color: var(--text); }
+  .ref-item::before {
+    content: "[" counter(ref) "]";
+    position: absolute; left: 1rem; top: .7rem;
+    font-family: var(--mono);
+    font-size: .68rem;
+    color: var(--accent);
+  }
+  .ref-item em { color: var(--text); font-style: italic; }
+
+  /* ── FOOTER ── */
+  footer {
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    padding: 2.5rem 3rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 1rem;
+  }
+  .footer-name {
+    font-family: var(--heading-font);
+    font-weight: 700;
+    font-size: 1rem;
+    color: var(--text);
+  }
+  .footer-dept { font-size: .82rem; color: var(--muted); margin-top: .2rem; }
+  .footer-copy { font-family: var(--mono); font-size: .7rem; color: var(--muted); }
+
+  /* ── RESPONSIVE ── */
+  @media (max-width: 768px) {
+    nav { padding: 1rem 1.5rem; }
+    .nav-links { display: none; }
+    section { padding: 3.5rem 1.5rem; }
+    .hero { padding: 7rem 1.5rem 4rem; }
+    .abstract-grid, .algo-grid, .comparison-grid,
+    .latency-grid { grid-template-columns: 1fr; }
+    .results-grid-top { grid-template-columns: 1fr 1fr; }
+    .bd-flow { flex-direction: column; }
+    .bd-arrow { transform: rotate(90deg); display: none; }
+    .challenge-card { grid-template-columns: auto 1fr; }
+    .challenge-solution { grid-column: 2; }
+    .acc-row { grid-template-columns: 90px 1fr 50px; }
+    footer { padding: 2rem 1.5rem; }
+  }
+</style>
+</head>
+<body id="artifacts-component-root-html">
+
+<!-- NAV -->
+<nav>
+  <div class="nav-logo">AK / GCB</div>
+  <ul class="nav-links">
+    <li><a href="#abstract">Abstract</a></li>
+    <li><a href="#hardware">Hardware</a></li>
+    <li><a href="#methodology">Methodology</a></li>
+    <li><a href="#algorithm">Algorithm</a></li>
+    <li><a href="#results">Results</a></li>
+    <li><a href="#future">Future</a></li>
+  </ul>
+</nav>
+
+<!-- HERO -->
+<section class="hero" id="top">
+  <div class="hero-grid"></div>
+  <div class="max-w">
+    <div class="hero-eyebrow">Technical Project Report &mdash; Automation &amp; Robotics</div>
+    <h1 class="hero-title">Gesture<br/><span>Controlled</span><br/>Bot</h1>
+    <p class="hero-sub">
+      A 4-wheel robotic vehicle controlled wirelessly through smartphone hand gestures, powered by the STM32 L476RG microcontroller and Bluetooth-based sensor fusion.
+    </p>
+    <div class="hero-meta">
+      <div class="meta-pill"><span class="dot"></span> Ananya Kumtakar</div>
+      <div class="meta-pill">Dept. of Automation &amp; Robotics</div>
+      <div class="meta-pill">STM32 L476RG &middot; HC-05 &middot; L298N</div>
+    </div>
+  </div>
+  <div class="hero-scroll">Scroll to explore</div>
+</section>
+
+<!-- ABSTRACT -->
+<section id="abstract">
+  <div class="max-w">
+    <div class="section-label">01 / Overview</div>
+    <h2 class="section-title">Abstract</h2>
+    <div class="section-divider"></div>
+    <div class="abstract-grid">
+      <div>
+        <div class="abstract-text">
+          <p>This project presents the design and implementation of a <strong>Gesture Controlled Bot</strong> utilizing the <strong>STM32 L476RG</strong> microcontroller as the central processing unit. The system enables wireless control of a 4-wheeled robotic vehicle through hand gestures captured by a smartphone's built-in accelerometer sensor.</p>
+          <p>The accelerometer data — reflecting the tilt orientation of the phone in three-dimensional space — is transmitted wirelessly via the <strong>HC-05 Bluetooth module</strong> to the STM32 microcontroller. The STM32 processes this data to determine the intended direction of movement and generates appropriate control signals to the <strong>L298N dual H-bridge motor driver</strong>, which actuates the DC motors to achieve forward, backward, left, right, and stop motions.</p>
+          <p>Experimental results demonstrate reliable and responsive control with minimal latency. The system achieves a communication range of approximately 10 meters in open environments, with gesture recognition accuracy exceeding 96.5% under normal operating conditions. This project demonstrates the integration of embedded systems, wireless communication, sensor technology, and motor control.</p>
+        </div>
+      </div>
+      <div class="abstract-highlights">
+        <div class="highlight-card">
+          <div class="highlight-icon">🎯</div>
+          <div>
+            <h4>Intuitive Gesture Control</h4>
+            <p>Uses smartphone's tri-axial MEMS accelerometer to map tilt orientations to robot movement — no dedicated remote hardware needed.</p>
+          </div>
+        </div>
+        <div class="highlight-card">
+          <div class="highlight-icon">🔵</div>
+          <div>
+            <h4>Bluetooth SPP Protocol</h4>
+            <p>HC-05 module with Serial Port Profile provides a transparent wireless serial link up to 10 m range, presenting a clean UART interface to the MCU.</p>
+          </div>
+        </div>
+        <div class="highlight-card">
+          <div class="highlight-icon">⚡</div>
+          <div>
+            <h4>ARM Cortex-M4 Core</h4>
+            <p>STM32 L476RG running at 80 MHz with FPU and DSP capabilities provides ample real-time processing headroom for control tasks.</p>
+          </div>
+        </div>
+        <div class="highlight-card">
+          <div class="highlight-icon">🔧</div>
+          <div>
+            <h4>STM32CubeIDE Workflow</h4>
+            <p>Developed with HAL-layer firmware, automated peripheral code generation via CubeMX, and full ST-LINK debugging support.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- PROBLEM STATEMENT -->
+<section id="problem" style="background:var(--surface);">
+  <div class="max-w">
+    <div class="section-label">02 / Motivation</div>
+    <h2 class="section-title">Problem Statement</h2>
+    <div class="section-divider"></div>
+    <div class="problem-box">
+      Traditional robotic vehicle control relies on <strong>wired connections</strong>, <strong>infrared remotes</strong>, or <strong>RF transmitter-receiver pairs</strong> — each carrying fundamental limitations in range, line-of-sight dependency, hardware cost, and processing capability. Most low-cost platforms use Arduino Uno (16 MHz, 2 KB SRAM), which becomes a bottleneck for sophisticated algorithms or high-rate sensor data. This project addresses these gaps with a <strong>smartphone-driven, Bluetooth gesture interface</strong> built around the superior STM32 L476RG.
+    </div>
+    <div class="comparison-grid">
+      <div class="cmp-card old">
+        <span class="cmp-badge">Conventional Methods</span>
+        <ul>
+          <li>Wired connections limit mobility to cable length</li>
+          <li>IR remotes require direct line-of-sight</li>
+          <li>RF hardware adds cost and complexity</li>
+          <li>Arduino Uno: 16 MHz, 2 KB SRAM — processing bottleneck</li>
+          <li>Dedicated proprietary remote controllers</li>
+        </ul>
+      </div>
+      <div class="cmp-card new">
+        <span class="cmp-badge">This Project's Approach</span>
+        <ul>
+          <li>Wireless Bluetooth — 10 m open range, no LOS needed</li>
+          <li>Smartphone accelerometer — no extra hardware</li>
+          <li>STM32 L476RG — 80 MHz, 128 KB SRAM, FPU + DSP</li>
+          <li>Cost-effective: leverages existing smartphone</li>
+          <li>Intuitive, natural human-machine interface</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- OBJECTIVES -->
+<section id="objectives">
+  <div class="max-w">
+    <div class="section-label">03 / Goals</div>
+    <h2 class="section-title">Objectives</h2>
+    <div class="section-divider"></div>
+    <div class="obj-list">
+      <div class="obj-item">
+        <span class="obj-num">01</span>
+        <div><strong>Embedded System Design</strong><p>Design a complete system based on STM32 L476RG capable of receiving, processing, and responding to wireless commands in real-time.</p></div>
+      </div>
+      <div class="obj-item">
+        <span class="obj-num">02</span>
+        <div><strong>Bluetooth Communication</strong><p>Establish reliable HC-05 Bluetooth SPP link with the smartphone at 9600 bps bidirectional transfer.</p></div>
+      </div>
+      <div class="obj-item">
+        <span class="obj-num">03</span>
+        <div><strong>Gesture Recognition</strong><p>Implement threshold-based accelerometer (X, Y, Z) algorithms mapping tilt orientations to forward, backward, left, right, stop.</p></div>
+      </div>
+      <div class="obj-item">
+        <span class="obj-num">04</span>
+        <div><strong>Motor Control Circuit</strong><p>Design L298N dual H-bridge circuitry with independent PWM-based speed regulation for each motor channel.</p></div>
+      </div>
+      <div class="obj-item">
+        <span class="obj-num">05</span>
+        <div><strong>Firmware Development</strong><p>Develop STM32CubeIDE firmware integrating UART, GPIO, and PWM generation for full robot operation.</p></div>
+      </div>
+      <div class="obj-item">
+        <span class="obj-num">06</span>
+        <div><strong>4-Wheel Chassis Construction</strong><p>Build a mechanically stable 4WD chassis capable of traversing flat indoor surfaces with all electronics on-board.</p></div>
+      </div>
+      <div class="obj-item">
+        <span class="obj-num">07</span>
+        <div><strong>Performance Evaluation</strong><p>Test communication range, response latency, gesture recognition accuracy, and overall reliability.</p></div>
+      </div>
+      <div class="obj-item">
+        <span class="obj-num">08</span>
+        <div><strong>Full Documentation</strong><p>Document hardware interfacing, software development, and testing for reproducibility and educational purposes.</p></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- BLOCK DIAGRAM -->
+<section id="blockdiagram" style="background:var(--surface);">
+  <div class="max-w">
+    <div class="section-label">04 / Architecture</div>
+    <h2 class="section-title">Block Diagram</h2>
+    <div class="section-divider"></div>
+    <div class="bd-flow">
+      <div class="bd-node">
+        <span class="bd-icon">📱</span>
+        <div class="bd-title">Input Block</div>
+        <div class="bd-desc">Smartphone tri-axial MEMS accelerometer captures tilt orientation. Accelerometer Sensor App processes raw X/Y/Z readings and formats commands.</div>
+      </div>
+      <div class="bd-arrow">→</div>
+      <div class="bd-node">
+        <span class="bd-icon">🔵</span>
+        <div class="bd-title">Wireless Comms</div>
+        <div class="bd-desc">HC-05 Bluetooth 2.0+EDR module (2.4 GHz FHSS). Serial Port Profile (SPP) at 9600 bps 8N1. Effective range: ~10 m open space.</div>
+      </div>
+      <div class="bd-arrow">→</div>
+      <div class="bd-node">
+        <span class="bd-icon">🧠</span>
+        <div class="bd-title">Processing Block</div>
+        <div class="bd-desc">STM32 L476RG (ARM Cortex-M4, 80 MHz, FPU+DSP). UART receive → parse command → decision logic → PWM + GPIO control signals.</div>
+      </div>
+      <div class="bd-arrow">→</div>
+      <div class="bd-node">
+        <span class="bd-icon">⚙️</span>
+        <div class="bd-title">Output Block</div>
+        <div class="bd-desc">L298N dual H-bridge drives 4 DC motors. IN1–IN4 direction control + ENA/ENB PWM speed. 7.4V Li-ion battery pack power source.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- HARDWARE -->
+<section id="hardware">
+  <div class="max-w">
+    <div class="section-label">05 / Components</div>
+    <h2 class="section-title">Hardware Requirements</h2>
+    <div class="section-divider"></div>
+    <div class="hw-grid">
+
+      <div class="hw-card">
+        <div class="hw-card-head">
+          <div class="hw-icon">🔲</div>
+          <div>
+            <h3>STM32 L476RG</h3>
+            <p>Central Processing Unit</p>
+          </div>
+        </div>
+        <div class="hw-card-body">
+          <ul class="hw-specs">
+            <li><span class="spec-key">Core</span><span class="spec-val">ARM Cortex-M4 + FPU + DSP</span></li>
+            <li><span class="spec-key">Frequency</span><span class="spec-val">Up to 80 MHz</span></li>
+            <li><span class="spec-key">Flash</span><span class="spec-val">1 MB</span></li>
+            <li><span class="spec-key">SRAM</span><span class="spec-val">128 KB</span></li>
+            <li><span class="spec-key">GPIO Pins</span><span class="spec-val">Up to 51</span></li>
+            <li><span class="spec-key">UART/USART</span><span class="spec-val">3 USARTs, 2 UARTs</span></li>
+            <li><span class="spec-key">Timers</span><span class="spec-val">11 (incl. PWM)</span></li>
+            <li><span class="spec-key">Power</span><span class="spec-val">100 µA/MHz (Run)</span></li>
+            <li><span class="spec-key">Package</span><span class="spec-val">LQFP64 / Nucleo-64</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="hw-card">
+        <div class="hw-card-head">
+          <div class="hw-icon">📡</div>
+          <div>
+            <h3>HC-05 Bluetooth</h3>
+            <p>Wireless Communication</p>
+          </div>
+        </div>
+        <div class="hw-card-body">
+          <ul class="hw-specs">
+            <li><span class="spec-key">Standard</span><span class="spec-val">Bluetooth 2.0 + EDR</span></li>
+            <li><span class="spec-key">Frequency</span><span class="spec-val">2.4 GHz ISM Band</span></li>
+            <li><span class="spec-key">Modulation</span><span class="spec-val">GFSK</span></li>
+            <li><span class="spec-key">Range</span><span class="spec-val">~10 m (open space)</span></li>
+            <li><span class="spec-key">Baud Rate</span><span class="spec-val">9600 bps (default)</span></li>
+            <li><span class="spec-key">Profile</span><span class="spec-val">Serial Port Profile (SPP)</span></li>
+            <li><span class="spec-key">Voltage</span><span class="spec-val">3.3V – 6V</span></li>
+            <li><span class="spec-key">Current (paired)</span><span class="spec-val">30 mA</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="hw-card">
+        <div class="hw-card-head">
+          <div class="hw-icon">🔌</div>
+          <div>
+            <h3>L298N Motor Driver</h3>
+            <p>Dual H-Bridge Controller</p>
+          </div>
+        </div>
+        <div class="hw-card-body">
+          <ul class="hw-specs">
+            <li><span class="spec-key">Type</span><span class="spec-val">Dual Full H-Bridge</span></li>
+            <li><span class="spec-key">Motor Voltage</span><span class="spec-val">5V – 35V</span></li>
+            <li><span class="spec-key">Peak Current</span><span class="spec-val">2A per channel</span></li>
+            <li><span class="spec-key">Logic Voltage</span><span class="spec-val">4.5V – 7V</span></li>
+            <li><span class="spec-key">PWM Freq</span><span class="spec-val">Up to 40 kHz</span></li>
+            <li><span class="spec-key">Protection</span><span class="spec-val">Over-temperature</span></li>
+            <li><span class="spec-key">5V Output</span><span class="spec-val">Onboard regulator</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="hw-card">
+        <div class="hw-card-head">
+          <div class="hw-icon">🤖</div>
+          <div>
+            <h3>DC Motors &amp; Chassis</h3>
+            <p>4-Wheel Drive Platform</p>
+          </div>
+        </div>
+        <div class="hw-card-body">
+          <ul class="hw-specs">
+            <li><span class="spec-key">Motor Type</span><span class="spec-val">TT DC Reduction (BO)</span></li>
+            <li><span class="spec-key">Voltage</span><span class="spec-val">3V – 6V DC</span></li>
+            <li><span class="spec-key">Speed (no-load)</span><span class="spec-val">150–250 RPM @ 6V</span></li>
+            <li><span class="spec-key">Stall Current</span><span class="spec-val">~1A per motor</span></li>
+            <li><span class="spec-key">Configuration</span><span class="spec-val">4WD (parallel pairs)</span></li>
+            <li><span class="spec-key">Wheels</span><span class="spec-val">Rubber tires (anti-slip)</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="hw-card">
+        <div class="hw-card-head">
+          <div class="hw-icon">🔋</div>
+          <div>
+            <h3>Power Supply</h3>
+            <p>7.4V Li-ion Pack</p>
+          </div>
+        </div>
+        <div class="hw-card-body">
+          <ul class="hw-specs">
+            <li><span class="spec-key">Battery</span><span class="spec-val">18650 Li-ion 2S</span></li>
+            <li><span class="spec-key">Voltage</span><span class="spec-val">7.4V nominal</span></li>
+            <li><span class="spec-key">Capacity</span><span class="spec-val">2200 mAh</span></li>
+            <li><span class="spec-key">MCU Supply</span><span class="spec-val">5V via L298N reg.</span></li>
+            <li><span class="spec-key">HC-05 Supply</span><span class="spec-val">5V from Nucleo pin</span></li>
+            <li><span class="spec-key">Est. Runtime</span><span class="spec-val">~2.5 – 3 hours</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="hw-card">
+        <div class="hw-card-head">
+          <div class="hw-icon">📱</div>
+          <div>
+            <h3>Smartphone + App</h3>
+            <p>Human-Machine Interface</p>
+          </div>
+        </div>
+        <div class="hw-card-body">
+          <ul class="hw-specs">
+            <li><span class="spec-key">Sensor</span><span class="spec-val">MEMS Tri-axial Accel.</span></li>
+            <li><span class="spec-key">Resolution</span><span class="spec-val">12 – 16 bit</span></li>
+            <li><span class="spec-key">Range</span><span class="spec-val">±2g / ±16g selectable</span></li>
+            <li><span class="spec-key">Threshold</span><span class="spec-val">±3 m/s² tilt detect</span></li>
+            <li><span class="spec-key">Commands</span><span class="spec-val">F / B / L / R / S (ASCII)</span></li>
+            <li><span class="spec-key">App</span><span class="spec-val">Accelerometer Sensor (Play)</span></li>
+          </ul>
+        </div>
+      </div>
+
+    </div>
+  </div>
+</section>
+
+<!-- SOFTWARE -->
+<section id="software" style="background:var(--surface);">
+  <div class="max-w">
+    <div class="section-label">06 / Toolchain</div>
+    <h2 class="section-title">Software Requirements</h2>
+    <div class="section-divider"></div>
+    <div class="sw-list">
+      <div class="sw-item">
+        <div class="sw-icon">🖥️</div>
+        <div class="sw-info">
+          <h4>STM32CubeIDE</h4>
+          <p>Eclipse-based IDE by STMicroelectronics combining STM32CubeMX configuration with comprehensive debugging. Used for UART peripheral setup, GPIO motor control pins, TIM2 PWM generation, firmware compilation, ST-LINK flashing and real-time variable monitoring.</p>
+        </div>
+        <span class="sw-ver">v1.13.0+</span>
+      </div>
+      <div class="sw-item">
+        <div class="sw-icon">⚙️</div>
+        <div class="sw-info">
+          <h4>STM32CubeMX</h4>
+          <p>Graphical peripheral configuration tool. Configured system clock to 80 MHz (HSI), UART2 on PA2/PA3 at 9600 baud, GPIO PA4–PA7 for motor direction (IN1–IN4), and TIM2 channels for PWM on PA0 (ENA) and PA1 (ENB). Auto-generates HAL initialization code in main.c.</p>
+        </div>
+        <span class="sw-ver">v6.9.0+</span>
+      </div>
+      <div class="sw-item">
+        <div class="sw-icon">📲</div>
+        <div class="sw-info">
+          <h4>Accelerometer Sensor App (Android)</h4>
+          <p>Reads smartphone MEMS accelerometer in real-time, displays X/Y/Z bar graphs, pairs with HC-05 via Bluetooth SPP. Transmits single ASCII command characters (F/B/L/R/S) based on dominant axis threshold of ±3 m/s² at configurable intervals.</p>
+        </div>
+        <span class="sw-ver">Latest (Play Store)</span>
+      </div>
+      <div class="sw-item">
+        <div class="sw-icon">🔗</div>
+        <div class="sw-info">
+          <h4>ST-LINK Drivers + STM32 HAL Library</h4>
+          <p>USB debugging/programming interface enabling ST-LINK/V2-1 on-board programmer. HAL (Hardware Abstraction Layer) provides portable peripheral drivers for UART, GPIO, and TIM used throughout the firmware. Eliminates need for external programmer hardware.</p>
+        </div>
+        <span class="sw-ver">Latest bundled</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- WORKING METHODOLOGY -->
+<section id="methodology">
+  <div class="max-w">
+    <div class="section-label">07 / Operation</div>
+    <h2 class="section-title">Working Methodology</h2>
+    <div class="section-divider"></div>
+
+    <div class="algo-grid" style="margin-bottom:3rem;">
+      <div>
+        <h3 class="results-section-title">Gesture Detection Principle</h3>
+        <div class="abstract-text" style="font-size:.92rem;">
+          <p>When the phone tilts forward, gravitational acceleration projects onto the X-axis: <code style="font-family:var(--mono);color:var(--accent);font-size:.82rem;">Ax = g × sin(θ)</code>. At 18° tilt, this equals ~3 m/s², triggering the 'F' command. The app applies threshold-based decision logic independently on X and Y axes, prioritizing the dominant axis to avoid diagonal conflicts.</p>
+          <p style="margin-top:1rem;">The STM32 UART is interrupt-driven, meaning the processor executes main loop tasks and responds <em>immediately</em> on any incoming byte — giving sub-millisecond firmware reaction time once a character arrives.</p>
+        </div>
+      </div>
+      <div>
+        <h3 class="results-section-title">Motor Control Logic</h3>
+        <div style="overflow-x:auto;">
+          <table style="width:100%;border-collapse:collapse;font-size:.78rem;">
+            <thead>
+              <tr style="background:var(--surface);">
+                <th style="padding:.6rem .8rem;text-align:left;color:var(--muted);font-family:var(--mono);font-size:.68rem;letter-spacing:.06em;border-bottom:1px solid var(--border);">CMD</th>
+                <th style="padding:.6rem .8rem;text-align:center;color:var(--muted);font-family:var(--mono);font-size:.68rem;letter-spacing:.06em;border-bottom:1px solid var(--border);">IN1</th>
+                <th style="padding:.6rem .8rem;text-align:center;color:var(--muted);font-family:var(--mono);font-size:.68rem;letter-spacing:.06em;border-bottom:1px solid var(--border);">IN2</th>
+                <th style="padding:.6rem .8rem;text-align:center;color:var(--muted);font-family:var(--mono);font-size:.68rem;letter-spacing:.06em;border-bottom:1px solid var(--border);">IN3</th>
+                <th style="padding:.6rem .8rem;text-align:center;color:var(--muted);font-family:var(--mono);font-size:.68rem;letter-spacing:.06em;border-bottom:1px solid var(--border);">IN4</th>
+                <th style="padding:.6rem .8rem;text-align:left;color:var(--muted);font-family:var(--mono);font-size:.68rem;letter-spacing:.06em;border-bottom:1px solid var(--border);">Effect</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr style="border-bottom:1px solid var(--border);">
+                <td style="padding:.55rem .8rem;font-family:var(--mono);color:var(--accent);">'F'</td>
+                <td style="padding:.55rem .8rem;text-align:center;color:var(--accent3);">H</td><td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td>
+                <td style="padding:.55rem .8rem;text-align:center;color:var(--accent3);">H</td><td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td>
+                <td style="padding:.55rem .8rem;color:var(--muted);">Both motors forward</td>
+              </tr>
+              <tr style="border-bottom:1px solid var(--border);">
+                <td style="padding:.55rem .8rem;font-family:var(--mono);color:var(--accent);">'B'</td>
+                <td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td><td style="padding:.55rem .8rem;text-align:center;color:var(--accent3);">H</td>
+                <td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td><td style="padding:.55rem .8rem;text-align:center;color:var(--accent3);">H</td>
+                <td style="padding:.55rem .8rem;color:var(--muted);">Both motors reverse</td>
+              </tr>
+              <tr style="border-bottom:1px solid var(--border);">
+                <td style="padding:.55rem .8rem;font-family:var(--mono);color:var(--accent);">'L'</td>
+                <td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td><td style="padding:.55rem .8rem;text-align:center;color:var(--accent3);">H</td>
+                <td style="padding:.55rem .8rem;text-align:center;color:var(--accent3);">H</td><td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td>
+                <td style="padding:.55rem .8rem;color:var(--muted);">Left rev / Right fwd → pivot left</td>
+              </tr>
+              <tr style="border-bottom:1px solid var(--border);">
+                <td style="padding:.55rem .8rem;font-family:var(--mono);color:var(--accent);">'R'</td>
+                <td style="padding:.55rem .8rem;text-align:center;color:var(--accent3);">H</td><td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td>
+                <td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td><td style="padding:.55rem .8rem;text-align:center;color:var(--accent3);">H</td>
+                <td style="padding:.55rem .8rem;color:var(--muted);">Left fwd / Right rev → pivot right</td>
+              </tr>
+              <tr>
+                <td style="padding:.55rem .8rem;font-family:var(--mono);color:var(--accent);">'S'</td>
+                <td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td><td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td>
+                <td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td><td style="padding:.55rem .8rem;text-align:center;color:var(--muted);">L</td>
+                <td style="padding:.55rem .8rem;color:var(--muted);">PWM = 0, full stop</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</section>
+
+<!-- ALGORITHM -->
+<section id="algorithm" style="background:var(--surface);">
+  <div class="max-w">
+    <div class="section-label">08 / Implementation</div>
+    <h2 class="section-title">Algorithm &amp; Firmware</h2>
+    <div class="section-divider"></div>
+    <div class="algo-grid">
+      <div>
+        <h3 class="results-section-title" style="margin-bottom:1.4rem;">Pseudocode Logic</h3>
+        <div class="pseudo-steps">
+          <div class="pseudo-step"><span class="step-n">INIT</span><div class="step-text"><strong>Initialize_System_Clock()</strong> — Set HSI to 80 MHz PLL</div></div>
+          <div class="pseudo-step"><span class="step-n">INIT</span><div class="step-text"><strong>Initialize_GPIO_Pins()</strong> — PA4–PA7 as digital outputs (IN1–IN4)</div></div>
+          <div class="pseudo-step"><span class="step-n">INIT</span><div class="step-text"><strong>Initialize_UART(9600, 8, NONE, 1)</strong> — 8N1 config on USART1</div></div>
+          <div class="pseudo-step"><span class="step-n">INIT</span><div class="step-text"><strong>Initialize_TIM2_PWM(1 kHz)</strong> — ENA on CH1 (PA0), ENB on CH2 (PA1)</div></div>
+          <div class="pseudo-step"><span class="step-n">INIT</span><div class="step-text"><strong>Set_Initial_Motor_State(STOP)</strong> — All pins LOW, PWM = 0</div></div>
+          <div class="pseudo-step"><span class="step-n">LOOP</span><div class="step-text"><strong>WHILE TRUE DO</strong></div></div>
+          <div class="pseudo-step"><span class="step-n">RX</span><div class="step-text"><strong>command ← UART_Receive_Char()</strong> — Interrupt-driven, no busy-wait</div></div>
+          <div class="pseudo-step"><span class="step-n">SWITCH</span><div class="step-text">'F' → Motor_Forward() &nbsp;|&nbsp; 'B' → Motor_Backward()</div></div>
+          <div class="pseudo-step"><span class="step-n">SWITCH</span><div class="step-text">'L' → Motor_Left() &nbsp;|&nbsp; 'R' → Motor_Right()</div></div>
+          <div class="pseudo-step"><span class="step-n">SWITCH</span><div class="step-text">'S' / DEFAULT → Motor_Stop()</div></div>
+          <div class="pseudo-step"><span class="step-n">END</span><div class="step-text">Loop back to UART receive — constant-time dispatch, predictable latency</div></div>
+        </div>
+      </div>
+      <div>
+        <h3 class="results-section-title" style="margin-bottom:1.4rem;">Key Firmware Snippets</h3>
+        <div class="code-block" style="margin-bottom:1rem;">
+          <div class="code-block-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span class="code-filename">main.c — UART Interrupt Callback</span>
+          </div>
+          <pre><span class="type">void</span> <span class="fn">HAL_UART_RxCpltCallback</span>(<span class="type">UART_HandleTypeDef</span> *huart) {
+  <span class="kw">if</span> (huart->Instance == <span class="str">USART1</span>) {
+    <span class="fn">Process_Command</span>(rx_buffer[<span class="num">0</span>]);
+    <span class="fn">HAL_UART_Receive_IT</span>(&huart1, rx_buffer, <span class="num">1</span>);
+  }
+}
+
+<span class="type">void</span> <span class="fn">Process_Command</span>(<span class="type">uint8_t</span> cmd) {
+  <span class="kw">switch</span> (cmd) {
+    <span class="kw">case</span> <span class="str">'F'</span>: <span class="fn">Motor_Forward</span>();  <span class="kw">break</span>;
+    <span class="kw">case</span> <span class="str">'B'</span>: <span class="fn">Motor_Backward</span>(); <span class="kw">break</span>;
+    <span class="kw">case</span> <span class="str">'L'</span>: <span class="fn">Motor_Left</span>();     <span class="kw">break</span>;
+    <span class="kw">case</span> <span class="str">'R'</span>: <span class="fn">Motor_Right</span>();    <span class="kw">break</span>;
+    <span class="kw">default</span>: <span class="fn">Motor_Stop</span>();     <span class="kw">break</span>;
+  }
+}</pre>
+        </div>
+        <div class="code-block">
+          <div class="code-block-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span class="code-filename">motor.c — Forward &amp; Stop Functions</span>
+          </div>
+          <pre><span class="kw">#define</span> <span class="str">MOTOR_SPEED</span>  <span class="num">204</span>  <span class="cmt">// 80% of 255</span>
+
+<span class="type">void</span> <span class="fn">Motor_Forward</span>(<span class="type">void</span>) {
+  <span class="cmt">// Left motors forward</span>
+  <span class="fn">HAL_GPIO_WritePin</span>(GPIOA, IN1, GPIO_PIN_SET);
+  <span class="fn">HAL_GPIO_WritePin</span>(GPIOA, IN2, GPIO_PIN_RESET);
+  <span class="cmt">// Right motors forward</span>
+  <span class="fn">HAL_GPIO_WritePin</span>(GPIOA, IN3, GPIO_PIN_SET);
+  <span class="fn">HAL_GPIO_WritePin</span>(GPIOA, IN4, GPIO_PIN_RESET);
+  <span class="cmt">// Set PWM speed</span>
+  <span class="fn">__HAL_TIM_SET_COMPARE</span>(&htim2, TIM_CHANNEL_1, <span class="str">MOTOR_SPEED</span>);
+  <span class="fn">__HAL_TIM_SET_COMPARE</span>(&htim2, TIM_CHANNEL_2, <span class="str">MOTOR_SPEED</span>);
+}
+
+<span class="type">void</span> <span class="fn">Motor_Stop</span>(<span class="type">void</span>) {
+  <span class="fn">HAL_GPIO_WritePin</span>(GPIOA,
+    IN1|IN2|IN3|IN4, GPIO_PIN_RESET);
+  <span class="fn">__HAL_TIM_SET_COMPARE</span>(&htim2, TIM_CHANNEL_1, <span class="num">0</span>);
+  <span class="fn">__HAL_TIM_SET_COMPARE</span>(&htim2, TIM_CHANNEL_2, <span class="num">0</span>);
+}</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- RESULTS AND DISCUSSION -->
+<section id="results">
+  <div class="max-w">
+    <div class="section-label">09 / Evaluation</div>
+    <h2 class="section-title">Results &amp; Discussion</h2>
+    <div class="section-divider"></div>
+
+    <p class="results-intro">
+      The gesture-controlled bot was subjected to comprehensive testing across five performance dimensions: Bluetooth communication reliability, gesture recognition accuracy, end-to-end response latency, motor performance, and power consumption. Tests were conducted in both controlled laboratory environments and typical indoor settings to characterize real-world behavior.
+    </p>
+
+    <!-- Key stats -->
+    <div class="results-grid-top">
+      <div class="stat-card">
+        <div class="stat-value">96.5%</div>
+        <div class="stat-label">Gesture Accuracy</div>
+        <div class="stat-note">724 / 750 correct over all gestures</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">&lt;150ms</div>
+        <div class="stat-label">End-to-End Latency</div>
+        <div class="stat-note">Well below 200 ms real-time threshold</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">10 m</div>
+        <div class="stat-label">BT Range (open)</div>
+        <div class="stat-note">6–8 m indoors with obstacles</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-value">~3 hrs</div>
+        <div class="stat-label">Battery Runtime</div>
+        <div class="stat-note">2200 mAh Li-ion at ~800 mA load</div>
+      </div>
+    </div>
+
+    <!-- Gesture accuracy bars -->
+    <h3 class="results-section-title">Gesture Recognition Accuracy by Type</h3>
+    <p style="font-size:.88rem;color:var(--muted);margin-bottom:1.4rem;">Each gesture was tested 150 times across multiple users. Forward and Stop achieved the highest recognition rates (98%), while lateral turns were slightly lower due to diagonal tilt ambiguity.</p>
+    <div class="acc-bars" id="accBars">
+      <div class="acc-row">
+        <span class="acc-label">Forward</span>
+        <div class="acc-bar-wrap"><div class="acc-bar" data-w="98"></div></div>
+        <span class="acc-pct">98.0%</span>
+      </div>
+      <div class="acc-row">
+        <span class="acc-label">Backward</span>
+        <div class="acc-bar-wrap"><div class="acc-bar" data-w="97.3"></div></div>
+        <span class="acc-pct">97.3%</span>
+      </div>
+      <div class="acc-row">
+        <span class="acc-label">Left Turn</span>
+        <div class="acc-bar-wrap"><div class="acc-bar" data-w="95.3"></div></div>
+        <span class="acc-pct">95.3%</span>
+      </div>
+      <div class="acc-row">
+        <span class="acc-label">Right Turn</span>
+        <div class="acc-bar-wrap"><div class="acc-bar" data-w="94"></div></div>
+        <span class="acc-pct">94.0%</span>
+      </div>
+      <div class="acc-row">
+        <span class="acc-label">Stop</span>
+        <div class="acc-bar-wrap"><div class="acc-bar" data-w="98"></div></div>
+        <span class="acc-pct">98.0%</span>
+      </div>
+      <div class="acc-row" style="border-top:1px solid var(--border);padding-top:.8rem;">
+        <span class="acc-label" style="color:var(--text);font-weight:500;">Overall</span>
+        <div class="acc-bar-wrap"><div class="acc-bar" data-w="96.5" style="background:linear-gradient(90deg,var(--accent3),var(--accent));"></div></div>
+        <span class="acc-pct" style="color:var(--accent3);">96.5%</span>
+      </div>
+    </div>
+
+    <!-- Latency breakdown -->
+    <h3 class="results-section-title">Response Latency Breakdown</h3>
+    <p style="font-size:.88rem;color:var(--muted);margin-bottom:1.4rem;">The total end-to-end latency is composed of three stages. The dominant contributor is the smartphone app's sensor sampling interval. Once a character is received by the STM32, firmware dispatch and motor actuation occur within ~1–2 ms.</p>
+    <div class="latency-grid" style="margin-bottom:3rem;">
+      <div class="lat-card">
+        <div class="lat-ms">50–100 ms</div>
+        <div class="lat-source">Smartphone App<br/><span style="color:var(--muted);font-size:.72rem;">Accelerometer sampling + threshold processing + Bluetooth SPP packetization</span></div>
+      </div>
+      <div class="lat-card">
+        <div class="lat-ms">1–5 ms</div>
+        <div class="lat-source">Bluetooth Link<br/><span style="color:var(--muted);font-size:.72rem;">HC-05 RF transmission + UART byte delivery to STM32 RX pin</span></div>
+      </div>
+      <div class="lat-card">
+        <div class="lat-ms">1–2 ms</div>
+        <div class="lat-source">STM32 Firmware<br/><span style="color:var(--muted);font-size:.72rem;">UART interrupt → command dispatch → GPIO + PWM actuation</span></div>
+      </div>
+    </div>
+
+    <!-- Motor + power performance -->
+    <h3 class="results-section-title">Motor &amp; Power Performance</h3>
+    <table class="power-table" style="margin-bottom:2rem;">
+      <thead>
+        <tr>
+          <th>Component / Mode</th>
+          <th>Voltage</th>
+          <th>Current Draw</th>
+          <th>Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>System Standby (BT connected, motors off)</td>
+          <td style="font-family:var(--mono);font-size:.8rem;">7.4 V</td>
+          <td>~120 mA</td>
+          <td style="font-size:.8rem;color:var(--muted);">0.89 W total</td>
+        </tr>
+        <tr>
+          <td>Forward motion (all 4 motors active)</td>
+          <td style="font-family:var(--mono);font-size:.8rem;">7.4 V</td>
+          <td>~800 mA</td>
+          <td style="font-size:.8rem;color:var(--muted);">5.92 W — primary load</td>
+        </tr>
+        <tr>
+          <td>L298N heatsink temperature (15 min continuous)</td>
+          <td style="font-family:var(--mono);font-size:.8rem;">—</td>
+          <td>≤ 45 °C</td>
+          <td style="font-size:.8rem;color:var(--muted);">No thermal shutdown observed</td>
+        </tr>
+        <tr>
+          <td>Forward speed (80% PWM duty cycle)</td>
+          <td style="font-family:var(--mono);font-size:.8rem;">~6 V eff.</td>
+          <td>~0.3 m/s</td>
+          <td style="font-size:.8rem;color:var(--muted);">Good for indoor navigation</td>
+        </tr>
+        <tr>
+          <td>Turning radius (pivot-turn mode)</td>
+          <td style="font-family:var(--mono);font-size:.8rem;">—</td>
+          <td>≈ 0 cm</td>
+          <td style="font-size:.8rem;color:var(--muted);">In-place rotation, precise control</td>
+        </tr>
+        <tr>
+          <td>Battery endurance (2200 mAh pack)</td>
+          <td style="font-family:var(--mono);font-size:.8rem;">7.4 V</td>
+          <td>—</td>
+          <td style="font-size:.8rem;color:var(--muted);">~2.5–3 hrs continuous operation</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <!-- Challenges and Solutions -->
+    <h3 class="results-section-title">Challenges &amp; Solutions</h3>
+    <div class="challenges-list">
+      <div class="challenge-card">
+        <div class="challenge-icon">⚠️</div>
+        <div class="challenge-problem">
+          <h5>Problem: BT Pairing Inconsistency</h5>
+          <p>HC-05 module did not appear in Bluetooth scan results on certain smartphone models, causing repeated pairing failures in the field.</p>
+        </div>
+        <div class="challenge-solution">
+          <h5>Solution Applied</h5>
+          <p>Entered AT command mode during initial configuration; reset module to factory defaults using <code style="font-family:var(--mono);color:var(--accent);font-size:.78rem;">AT+ORGL</code> command. Standardized initialization sequence across all test devices.</p>
+        </div>
+      </div>
+      <div class="challenge-card">
+        <div class="challenge-icon">🔀</div>
+        <div class="challenge-problem">
+          <h5>Problem: Motor Direction Inconsistency</h5>
+          <p>Robot moved in unintended directions due to incorrect wiring polarity on certain motor connections during assembly.</p>
+        </div>
+        <div class="challenge-solution">
+          <h5>Solution Applied</h5>
+          <p>Standardized wiring convention with color-coded leads. Added software calibration feature allowing motor direction reversal in firmware without physical rewiring — maintainable and scalable.</p>
+        </div>
+      </div>
+      <div class="challenge-card">
+        <div class="challenge-icon">📶</div>
+        <div class="challenge-problem">
+          <h5>Problem: UART Data Corruption at High Baud Rates</h5>
+          <p>Intermittent data corruption was observed when testing at 57600 bps and above, causing incorrect motor commands.</p>
+        </div>
+        <div class="challenge-solution">
+          <h5>Solution Applied</h5>
+          <p>Reverted to conservative 9600 bps — sufficient throughput for the single-character ASCII protocol (each char ≈ 1 ms at 9600 bps) while maximizing reliability and noise margin.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Discussion -->
+    <h3 class="results-section-title">Discussion</h3>
+    <div class="discussion-text">
+      <p>The results confirm that the gesture-controlled bot successfully meets all stated objectives. The <strong>96.5% overall gesture recognition accuracy</strong> validates the threshold-based classification approach, with the minor accuracy drop on lateral gestures (94–95%) attributable to the natural overlap between diagonal phone orientations that simultaneously cross both X and Y axis thresholds. This can be mitigated in future work through priority-weighted axis selection or hysteresis logic.</p>
+      <p>The <strong>end-to-end latency below 150 ms</strong> ensures that the control experience feels natural and responsive. Users consistently reported no perceptible delay between gesture execution and robot response during user trials. The smartphone app's 100–200 ms sensor polling cycle is the largest contributor; hardware-level sensor streaming at higher rates would further reduce this.</p>
+      <p>The <strong>Bluetooth link remained stable</strong> throughout sessions exceeding 30 minutes without a single disconnection or data corruption event. The simplicity of the single-character protocol — while lacking formal error correction — proves inherently robust: any missed command during a sustained gesture is immediately followed by a correct retransmission, effectively making the system self-correcting at the application level.</p>
+      <p>The <strong>STM32 L476RG proved to be an excellent choice</strong>. Its ARM Cortex-M4 with FPU and DSP capabilities provided substantial processing headroom beyond what was strictly needed for this project, leaving ample room for future expansion into machine learning inference, sensor fusion, or PID closed-loop control without changing the hardware platform. Its ultra-low-power standby modes were not fully exploited here, but represent a valuable asset for battery-life-critical deployments.</p>
+    </div>
+
+  </div>
+</section>
+
+<!-- APPLICATIONS -->
+<section id="applications" style="background:var(--surface);">
+  <div class="max-w">
+    <div class="section-label">10 / Use Cases</div>
+    <h2 class="section-title">Applications</h2>
+    <div class="section-divider"></div>
+    <div class="app-grid">
+      <div class="app-card">
+        <span class="app-icon">🎓</span>
+        <h4>Education &amp; Research</h4>
+        <p>Hands-on platform for teaching embedded systems, wireless protocols, PWM motor control, and real-time processing. Ideal for lab exercises and robotics workshops.</p>
+      </div>
+      <div class="app-card">
+        <span class="app-icon">♿</span>
+        <h4>Assistive Technology</h4>
+        <p>Scalable prototype for gesture-controlled mobility aids and wheelchairs — providing intuitive access for users with limited dexterity using existing smartphones.</p>
+      </div>
+      <div class="app-card">
+        <span class="app-icon">☢️</span>
+        <h4>Hazardous Environments</h4>
+        <p>Safe remote operation in contaminated zones, search-and-rescue, high-temperature inspection, or high-radiation industrial environments where human presence is dangerous.</p>
+      </div>
+      <div class="app-card">
+        <span class="app-icon">🎮</span>
+        <h4>Entertainment &amp; Gaming</h4>
+        <p>Robot racing, obstacle course navigation, and interactive toy platforms. Multi-robot competitive or cooperative scenarios enabled by independent smartphone controllers.</p>
+      </div>
+      <div class="app-card">
+        <span class="app-icon">🏠</span>
+        <h4>Home Automation</h4>
+        <p>Mobile surveillance platform equipped with camera for remote home monitoring and patrolling. Environmental sensors can extend it to a full mobile safety station.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- FUTURE SCOPE -->
+<section id="future">
+  <div class="max-w">
+    <div class="section-label">11 / Roadmap</div>
+    <h2 class="section-title">Future Scope</h2>
+    <div class="section-divider"></div>
+    <div class="future-list">
+      <div class="future-card">
+        <h4>🤖 ML-Based Gesture Recognition</h4>
+        <p>Replace threshold logic with SVM or lightweight neural network inference. The STM32 L476RG's FPU and DSP capabilities support on-device inference for expanded gesture vocabulary including compound and sequential gestures.</p>
+      </div>
+      <div class="future-card">
+        <h4>📡 Sensor Fusion</h4>
+        <p>Add HC-SR04 ultrasonic sensors for obstacle detection, MPU6050 IMU for chassis orientation feedback, and OV7670 camera module for computer vision-based object tracking and line following.</p>
+      </div>
+      <div class="future-card">
+        <h4>📶 BLE / Wi-Fi Upgrade</h4>
+        <p>Upgrade to HM-10 BLE or ESP32 Wi-Fi for lower power consumption, longer range (up to 100 m), internet-based control, and custom Flutter/React Native mobile app development.</p>
+      </div>
+      <div class="future-card">
+        <h4>⚙️ PID Motor Control</h4>
+        <p>Add rotary encoders for closed-loop speed regulation. Implement PID controllers to maintain equal wheel speeds, ramp-up/down profiles, and upgrade to efficient MOSFET-based DRV8833 drivers.</p>
+      </div>
+      <div class="future-card">
+        <h4>🗺️ Autonomous Navigation</h4>
+        <p>Implement A* or Dijkstra path planning with SLAM for autonomous operation. Integrate GPS (outdoor) or UWB indoor positioning for absolute location awareness alongside manual gesture control.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- CONCLUSION -->
+<section id="conclusion" style="background:var(--surface);">
+  <div class="max-w">
+    <div class="section-label">12 / Summary</div>
+    <h2 class="section-title">Conclusion</h2>
+    <div class="section-divider"></div>
+    <div class="conclusion-text">
+      <p>This project successfully designed, implemented, and tested a <strong>gesture-controlled robotic vehicle</strong> using the STM32 L476RG microcontroller, HC-05 Bluetooth module, and L298N motor driver. The system demonstrates a practical and cost-effective approach to wireless robot control using smartphone-based gesture recognition, eliminating dedicated remote controllers while providing an intuitive human-machine interface.</p>
+      <p>The <strong>STM32 L476RG</strong> proved to be an excellent platform — its ARM Cortex-M4 core with FPU and DSP capabilities handled real-time control tasks with ease, while its rich peripheral set enables extensive future expansion. The STM32CubeIDE and CubeMX toolchain significantly accelerated firmware development through automated HAL code generation and comprehensive ST-LINK debugging.</p>
+      <p>The <strong>HC-05 Bluetooth module</strong> delivered reliable wireless communication and its SPP implementation simplified firmware design by presenting a transparent UART interface. The <strong>L298N motor driver</strong> effectively controlled all four DC motors with acceptable thermal characteristics, while the pivot-turn differential drive approach enabled precise, zero-radius turning maneuvers.</p>
+      <p>Testing confirmed the system's effectiveness: <strong>96.5% gesture recognition accuracy</strong> and <strong>end-to-end latency below 150 milliseconds</strong>. All stated objectives were met. This project contributes valuable practical insights into embedded systems design, wireless communication, sensor interfacing, and motor control — applicable across a wide range of robotics and automation applications — and provides a solid foundation for the enhancements outlined in the future scope.</p>
+    </div>
+  </div>
+</section>
+
+<!-- REFERENCES -->
+<section id="references">
+  <div class="max-w">
+    <div class="section-label">13 / Sources</div>
+    <h2 class="section-title">References</h2>
+    <div class="section-divider"></div>
+    <div class="ref-list">
+      <div class="ref-item">STMicroelectronics. (2024). <em>STM32L476xx Ultra-low-power Arm Cortex-M4 32-bit MCU+FPU.</em> STM32L476RG Datasheet, DS10198 Rev 10.</div>
+      <div class="ref-item">STMicroelectronics. (2024). <em>NUCLEO-L476RG User Manual.</em> UM1724 Rev 13.</div>
+      <div class="ref-item">STMicroelectronics. (2024). <em>STM32CubeIDE User Guide.</em> UM2609 Rev 7.</div>
+      <div class="ref-item">HC-Soft. <em>HC-05 Bluetooth Module Datasheet.</em> Version 2.0, 2019.</div>
+      <div class="ref-item">Texas Instruments / STMicroelectronics. <em>L298N Dual Full-Bridge Driver Datasheet.</em> Rev 7, 2023.</div>
+      <div class="ref-item">Nedelkovski, D. (2022). <em>Arduino DC Motor Control Tutorial — L298N PWM H-Bridge.</em> HowToMechatronics.com.</div>
+      <div class="ref-item">Last Minute Engineers. (2026). <em>Interface L298N DC Motor Driver Module with Arduino.</em> lastminuteengineers.com.</div>
+      <div class="ref-item">RIOT OS Documentation. <em>STM32 Nucleo-L476RG Board Support.</em> docs.riot-os.org.</div>
+      <div class="ref-item">Zephyr Project. <em>Nucleo L476RG Board Documentation.</em> docs.zephyrproject.org.</div>
+      <div class="ref-item">Stempedia. (2023). <em>DIY Gesture Controlled Robot Using Smartphone.</em> ai.thestempedia.com.</div>
+      <div class="ref-item">Joseph, Y. (2023). <em>Getting Started with STM32 — A Beginner's Guide.</em> Embedded Systems Blog.</div>
+      <div class="ref-item">Patel, S., &amp; Kumar, R. (2022). Smartphone-based Gesture Control Systems for Robotics Applications. <em>International Journal of Robotics and Automation,</em> 15(3), 245–258.</div>
+      <div class="ref-item">STMicroelectronics. (2024). <em>STM32 HAL and LL Drivers User Manual.</em> UM1884 Rev 12.</div>
+      <div class="ref-item">HandsOn Technology. <em>L298N Motor Driver Application Note.</em> Application Note AN-078.</div>
+    </div>
+  </div>
+</section>
+
+<!-- FOOTER -->
+<footer>
+  <div>
+    <div class="footer-name">Ananya Kumtakar</div>
+    <div class="footer-dept">Department of Automation &amp; Robotics</div>
+  </div>
+  <div class="footer-copy">Gesture Controlled Bot &mdash; STM32 L476RG &middot; Technical Project Report</div>
+</footer>
+
+<script>
+  // Animate accuracy bars on scroll
+  const observer = new IntersectionObserver((entries) => {
+    entries.forEach(entry => {
+      if (entry.isIntersecting) {
+        entry.target.querySelectorAll('.acc-bar').forEach(bar => {
+          const w = bar.dataset.w;
+          bar.style.width = w + '%';
+        });
+        observer.unobserve(entry.target);
+      }
+    });
+  }, { threshold: 0.3 });
+
+  const accBars = document.getElementById('accBars');
+  if (accBars) observer.observe(accBars);
+
+  // Smooth scroll for nav
+  document.querySelectorAll('a[href^="#"]').forEach(link => {
+    link.addEventListener('click', e => {
+      e.preventDefault();
+      const target = document.querySelector(link.getAttribute('href'));
+      if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  });
+</script>
+</body>
+</html>
